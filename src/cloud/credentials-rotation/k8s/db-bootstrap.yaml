@@ -1,0 +1,113 @@
+# One-shot Job that connects with the RDS master user and makes sure the
+# application database and user exist, with the password demo.sh generated.
+# It is idempotent: demo.sh runs it on `up` (also when re-run after rotations, with
+# whatever username Secrets Manager holds) and on `rotate-unsafe`. The zero-downtime
+# `rotate` uses db-rotate-prepare.yaml and db-rotate-cleanup.yaml instead.
+#
+# demo.sh creates the `db-bootstrap` Secret right before running this Job and
+# deletes both afterwards, so the master credentials never stay in the cluster.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: db-admin
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-bootstrap
+  namespace: db-admin
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 300
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70 # postgres user in the alpine image
+        runAsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: psql
+          image: postgres:18.7-alpine
+          envFrom:
+            - secretRef:
+                name: db-bootstrap
+          env:
+            - name: PGSSLMODE
+              value: require
+            - name: PGCONNECT_TIMEOUT
+              value: "10"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              export PGHOST="$DB_HOST" PGPORT="$DB_PORT" PGDATABASE=postgres
+              export PGUSER="$MASTER_USERNAME" PGPASSWORD="$MASTER_PASSWORD"
+
+              # Values are read with \getenv and quoted with format(%I / %L),
+              # so the password is never part of the command line.
+              psql -X -v ON_ERROR_STOP=1 <<'SQL'
+              \getenv app_user APP_USERNAME
+              \getenv app_password APP_PASSWORD
+              \getenv app_db APP_DBNAME
+
+              -- Group role that carries every privilege of the application. Login roles
+              -- (app_user, app_user_a, app_user_b) only get membership, so `demo.sh rotate`
+              -- can replace the login role without touching the grants.
+              SELECT 'CREATE ROLE app_readers NOLOGIN'
+              WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_readers') \gexec
+
+              -- Application user (whichever name is in Secrets Manager): create it once,
+              -- (re)set its password every run, and make sure it is in app_readers.
+              SELECT format('CREATE ROLE %I LOGIN IN ROLE app_readers', :'app_user')
+              WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'app_user') \gexec
+              SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L', :'app_user', :'app_password') \gexec
+              SELECT format('GRANT app_readers TO %I', :'app_user')
+              WHERE NOT pg_has_role(:'app_user', 'app_readers', 'MEMBER') \gexec
+
+              -- Fake database that only the application roles may connect to.
+              SELECT format('CREATE DATABASE %I', :'app_db')
+              WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'app_db') \gexec
+              SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', :'app_db') \gexec
+              SELECT format('GRANT CONNECT ON DATABASE %I TO app_readers', :'app_db') \gexec
+
+              \connect :app_db
+
+              CREATE TABLE IF NOT EXISTS orders (
+                id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                customer   text           NOT NULL,
+                product    text           NOT NULL,
+                amount     numeric(10, 2) NOT NULL,
+                created_at timestamptz    NOT NULL DEFAULT now()
+              );
+
+              INSERT INTO orders (customer, product, amount, created_at)
+              SELECT
+                'customer-' || (1 + floor(random() * 200))::int,
+                (ARRAY['keyboard', 'mouse', 'monitor', 'laptop', 'headset', 'webcam'])[1 + floor(random() * 6)::int],
+                round((5 + random() * 995)::numeric, 2),
+                now() - random() * interval '90 days'
+              FROM generate_series(1, 1000)
+              WHERE NOT EXISTS (SELECT FROM orders);
+
+              -- Read-only access for the application roles. The default privileges
+              -- cover tables the master user creates later.
+              GRANT USAGE ON SCHEMA public TO app_readers;
+              GRANT SELECT ON ALL TABLES IN SCHEMA public TO app_readers;
+              ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO app_readers;
+              SQL
+
+              echo "Database '$APP_DBNAME' and user '$APP_USERNAME' are ready"

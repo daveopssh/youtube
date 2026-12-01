@@ -49,7 +49,7 @@ Demos de cloud y servicios gestionados.
 
 | Demo | Descripción | Código |
 |------|-------------|--------|
-| — | Próximamente | [`src/cloud/`](./src/cloud/) |
+| **credentials-rotation** | Rotación de credenciales con OpenTofu: RDS PostgreSQL, Secrets Manager, External Secrets y Reloader en EKS | [`src/cloud/credentials-rotation/`](./src/cloud/credentials-rotation/) |
 
 Índice de la sección: [`src/cloud/README.md`](./src/cloud/README.md)
 
@@ -99,7 +99,8 @@ Demos de inteligencia artificial aplicada a flujos DevOps.
     │   ├── README.md
     │   └── platform/
     ├── cloud/                # Demos de Cloud
-    │   └── README.md
+    │   ├── README.md
+    │   └── credentials-rotation/
     └── ai/                   # Demos de AI
         └── README.md
 ```

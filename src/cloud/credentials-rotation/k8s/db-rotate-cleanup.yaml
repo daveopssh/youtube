@@ -1,0 +1,128 @@
+# Last step of `./demo.sh rotate` (zero-downtime rotation): drop the OLD login role
+# once the app runs with the new one.
+#
+# demo.sh only starts this Job after the new pod is running and the old pod is gone.
+# Even so, the Job waits (up to 120s) until pg_stat_activity has no session left for
+# the old user. If sessions remain, it terminates them and says so. Then, in the
+# application database, it hands anything the old role owns to the master user and
+# drops its privileges, and finally drops the role itself.
+#
+# demo.sh creates the `db-bootstrap` Secret right before running this Job and
+# deletes both afterwards, so the master credentials never stay in the cluster.
+# The namespace is created by demo.sh.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-rotate-cleanup
+  namespace: db-admin
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70 # postgres user in the alpine image
+        runAsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: psql
+          image: postgres:18.7-alpine
+          envFrom:
+            - secretRef:
+                name: db-bootstrap
+          env:
+            - name: PGSSLMODE
+              value: require
+            - name: PGCONNECT_TIMEOUT
+              value: "10"
+            - name: WAIT_SECONDS
+              value: "120"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              export PGHOST="$DB_HOST" PGPORT="$DB_PORT" PGDATABASE=postgres
+              export PGUSER="$MASTER_USERNAME" PGPASSWORD="$MASTER_PASSWORD"
+
+              # Never drop the role the app is supposed to use now, or the master.
+              if [ "$OLD_USERNAME" = "$NEW_USERNAME" ] || [ "$OLD_USERNAME" = "$MASTER_USERNAME" ]; then
+                echo "error: refusing to drop '$OLD_USERNAME'" >&2
+                exit 1
+              fi
+
+              # pg_stat_activity only shows other users' sessions to superusers and
+              # members of pg_read_all_stats. Without that, "no sessions" means nothing.
+              can_see="$(printf '%s\n' "SELECT pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')
+                OR COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), false)" |
+                psql -X -tA -v ON_ERROR_STOP=1)"
+              if [ "$can_see" != "t" ]; then
+                echo "error: the master user cannot see other users' sessions in pg_stat_activity" >&2
+                exit 1
+              fi
+
+              sessions() {
+                printf '%s\n' "SELECT count(*) FROM pg_stat_activity WHERE usename = :'old_user'" |
+                  psql -X -tA -v ON_ERROR_STOP=1 -v old_user="$OLD_USERNAME"
+              }
+
+              # Wait for the old pod's last connection to go away.
+              deadline=$(($(date +%s) + WAIT_SECONDS))
+              n="$(sessions)"
+              while [ "$n" -gt 0 ] && [ "$(date +%s)" -lt "$deadline" ]; do
+                echo "waiting: $n session(s) still open for '$OLD_USERNAME'"
+                sleep 5
+                n="$(sessions)"
+              done
+
+              if [ "$n" -gt 0 ]; then
+                terminated="$(printf '%s\n' "SELECT count(*) FROM (SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = :'old_user') t" |
+                  psql -X -tA -v ON_ERROR_STOP=1 -v old_user="$OLD_USERNAME")"
+                echo "WARNING: $n session(s) of '$OLD_USERNAME' were still open after ${WAIT_SECONDS}s; terminated $terminated"
+                sleep 2
+              else
+                echo "no sessions left for '$OLD_USERNAME'"
+              fi
+
+              psql -X -v ON_ERROR_STOP=1 <<'SQL'
+              \getenv old_user OLD_USERNAME
+              \getenv master_user MASTER_USERNAME
+              \getenv app_db APP_DBNAME
+
+              SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = :'old_user') AS old_exists \gset
+              \if :old_exists
+                \connect :app_db
+
+                -- REASSIGN OWNED needs the right to SET ROLE to the old role (PostgreSQL 16+);
+                -- the master created it, so it can grant that to itself.
+                SELECT format('GRANT %I TO %I WITH SET TRUE', :'old_user', :'master_user')
+                WHERE NOT pg_has_role(:'master_user', :'old_user', 'SET') \gexec
+
+                SELECT count(*) AS relations_owned_by_old_user
+                FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
+                WHERE r.rolname = :'old_user';
+
+                SELECT format('REASSIGN OWNED BY %I TO %I', :'old_user', :'master_user') \gexec
+                SELECT format('DROP OWNED BY %I', :'old_user') \gexec
+
+                \connect postgres
+                SELECT format('DROP ROLE IF EXISTS %I', :'old_user') \gexec
+              \endif
+
+              SELECT count(*) AS old_roles_left FROM pg_roles WHERE rolname = :'old_user';
+              SQL
+
+              echo "Old role '$OLD_USERNAME' is gone"

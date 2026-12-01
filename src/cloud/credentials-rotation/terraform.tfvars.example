@@ -1,0 +1,7 @@
+# Copy to terraform.tfvars (ignored by git) to override the defaults.
+
+# The EKS API is open to 0.0.0.0/0 by default (demo only).
+# Uncomment and replace with your own public IPv4 /32 to restrict it.
+# allowed_cidr_blocks = ["203.0.113.10/32"]
+
+# aws_profile = "my-profile"

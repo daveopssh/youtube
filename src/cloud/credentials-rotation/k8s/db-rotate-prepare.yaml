@@ -1,0 +1,116 @@
+# Step 1 of `./demo.sh rotate` (zero-downtime rotation): create the NEW login role
+# while the OLD one keeps working. Nothing is dropped here.
+#
+#   - ensures the NOLOGIN group role app_readers (CONNECT, USAGE, SELECT, default
+#     privileges for future tables),
+#   - makes sure the old user is a member of app_readers (migration from a plain
+#     app_user that only has direct grants),
+#   - creates the new role LOGIN PASSWORD ... IN ROLE app_readers (a stale role with
+#     that name is dropped first, unless it still has sessions).
+#
+# demo.sh creates the `db-bootstrap` Secret right before running this Job and
+# deletes both afterwards, so the master credentials never stay in the cluster.
+# The namespace is created by demo.sh.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: db-rotate-prepare
+  namespace: db-admin
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70 # postgres user in the alpine image
+        runAsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: psql
+          image: postgres:18.7-alpine
+          envFrom:
+            - secretRef:
+                name: db-bootstrap
+          env:
+            - name: PGSSLMODE
+              value: require
+            - name: PGCONNECT_TIMEOUT
+              value: "10"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              export PGHOST="$DB_HOST" PGPORT="$DB_PORT" PGDATABASE=postgres
+              export PGUSER="$MASTER_USERNAME" PGPASSWORD="$MASTER_PASSWORD"
+
+              # pg_stat_activity only shows other users' sessions to superusers and
+              # members of pg_read_all_stats. Without that, "no sessions" means nothing.
+              can_see="$(printf '%s\n' "SELECT pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')
+                OR COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = current_user), false)" |
+                psql -X -tA -v ON_ERROR_STOP=1)"
+              if [ "$can_see" != "t" ]; then
+                echo "error: the master user cannot see other users' sessions in pg_stat_activity" >&2
+                exit 1
+              fi
+
+              # A stale role from an earlier, interrupted rotation may be replaced, but
+              # never while somebody is connected with it.
+              busy="$(printf '%s\n' "SELECT count(*) FROM pg_stat_activity WHERE usename = :'new_user'" |
+                psql -X -tA -v ON_ERROR_STOP=1 -v new_user="$NEW_USERNAME")"
+              if [ "$busy" != "0" ]; then
+                echo "error: role '$NEW_USERNAME' already exists and has $busy session(s); refusing to replace it" >&2
+                exit 1
+              fi
+
+              # Values are read with \getenv and quoted with format(%I / %L),
+              # so the password is never part of the command line.
+              psql -X -v ON_ERROR_STOP=1 <<'SQL'
+              \getenv old_user OLD_USERNAME
+              \getenv new_user NEW_USERNAME
+              \getenv new_password NEW_PASSWORD
+              \getenv app_db APP_DBNAME
+
+              -- Group role that carries every privilege (same as db-bootstrap.yaml).
+              SELECT 'CREATE ROLE app_readers NOLOGIN'
+              WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_readers') \gexec
+              SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', :'app_db') \gexec
+              SELECT format('GRANT CONNECT ON DATABASE %I TO app_readers', :'app_db') \gexec
+
+              \connect :app_db
+
+              GRANT USAGE ON SCHEMA public TO app_readers;
+              GRANT SELECT ON ALL TABLES IN SCHEMA public TO app_readers;
+              ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO app_readers;
+
+              -- The old user must keep working while the app moves over, and it must
+              -- be in the group so nothing depends on its direct grants.
+              SELECT format('GRANT app_readers TO %I', :'old_user')
+              WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = :'old_user')
+                AND NOT pg_has_role(:'old_user', 'app_readers', 'MEMBER') \gexec
+
+              -- New login role. A leftover with the same name (checked above to have no
+              -- sessions) is dropped first; it only has membership, so DROP ROLE is enough.
+              SELECT format('DROP ROLE %I', :'new_user')
+              WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = :'new_user') \gexec
+              SELECT format('CREATE ROLE %I LOGIN PASSWORD %L IN ROLE app_readers', :'new_user', :'new_password') \gexec
+
+              SELECT count(*) AS members_of_app_readers
+              FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
+              WHERE g.rolname = 'app_readers';
+              SQL
+
+              echo "Role '$NEW_USERNAME' is ready; '$OLD_USERNAME' is untouched"

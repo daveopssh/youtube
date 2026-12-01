@@ -1,0 +1,125 @@
+# Fake application that queries the demo database every few seconds.
+#
+# Credentials flow:
+#   AWS Secrets Manager --(External Secrets, every 30s)--> Secret app-db-credentials
+#   --(volume mount)--> /etc/db-credentials/{host,port,dbname,username,password}
+#
+# The app reads the files once at startup, like an app that builds its
+# connection pool on boot. When the Secret changes, Stakater Reloader rolls the
+# Deployment so the new pod picks up the new password.
+#
+# __APP_SECRET_NAME__ is replaced by demo.sh with the Secrets Manager secret name.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo-app
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: app-db-credentials
+  namespace: demo-app
+spec:
+  # Short interval so a rotation reaches the cluster quickly during the demo.
+  refreshInterval: 30s
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: aws-secrets-manager
+  target:
+    name: app-db-credentials
+    creationPolicy: Owner
+  dataFrom:
+    - extract:
+        key: __APP_SECRET_NAME__
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: db-client
+  namespace: demo-app
+  annotations:
+    # Roll the Deployment whenever this Secret changes.
+    secret.reloader.stakater.com/reload: app-db-credentials
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: db-client
+  template:
+    metadata:
+      labels:
+        app: db-client
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70 # postgres user in the alpine image
+        runAsGroup: 70
+        fsGroup: 70 # lets the non-root user read the mounted Secret files
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: db-client
+          image: postgres:18.7-alpine
+          env:
+            - name: QUERY_INTERVAL_SECONDS
+              value: "5"
+            - name: PGSSLMODE
+              value: require
+            - name: PGCONNECT_TIMEOUT
+              value: "5"
+          volumeMounts:
+            - name: db-credentials
+              mountPath: /etc/db-credentials
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              # The shell is PID 1 and ignores signals without a trap. The postgres
+              # image sets STOPSIGNAL SIGINT, so handle INT as well as TERM.
+              trap 'echo "stopping"; exit 0' INT TERM
+              creds=/etc/db-credentials
+
+              # Read the credentials once, at startup.
+              export PGHOST="$(cat "$creds/host")"
+              export PGPORT="$(cat "$creds/port")"
+              export PGDATABASE="$(cat "$creds/dbname")"
+              export PGUSER="$(cat "$creds/username")"
+              export PGPASSWORD="$(cat "$creds/password")"
+
+              # Short fingerprint to show which password is in use without printing it.
+              fingerprint="$(printf '%s' "$PGPASSWORD" | sha256sum | cut -c1-8)"
+              echo "starting: user=$PGUSER db=$PGDATABASE host=$PGHOST password_sha256=$fingerprint interval=${QUERY_INTERVAL_SECONDS}s"
+
+              query="SELECT current_user,
+                            (SELECT count(*) FROM orders) AS orders,
+                            (SELECT customer || ' bought a ' || product || ' for ' || amount
+                               FROM orders ORDER BY random() LIMIT 1) AS sample"
+
+              while true; do
+                ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                if out="$(psql -X -A -t -q -F ' | ' -c "$query" 2>&1)"; then
+                  echo "$ts OK    password_sha256=$fingerprint | $out"
+                else
+                  echo "$ts ERROR password_sha256=$fingerprint | $(echo "$out" | tr '\n' ' ')"
+                fi
+                # Background sleep + wait lets the TERM trap fire immediately.
+                sleep "$QUERY_INTERVAL_SECONDS" &
+                wait $! || true
+              done
+      volumes:
+        - name: db-credentials
+          secret:
+            secretName: app-db-credentials
+            defaultMode: 0440

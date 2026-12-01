@@ -26,8 +26,9 @@ demo, and follow that demo's `README.md` to reproduce what the video shows.
     ├── k8s/                     # Kubernetes / EKS demos
     │   ├── README.md
     │   └── platform/            # EKS platform via tf-eks-platform + Nginx on Karpenter Spot
-    ├── cloud/                   # Placeholder section (no demos yet)
-    │   └── README.md
+    ├── cloud/                   # Cloud / AWS demos
+    │   ├── README.md
+    │   └── credentials-rotation/ # RDS PostgreSQL + Secrets Manager + External Secrets + Reloader on EKS
     └── ai/                      # Placeholder section (no demos yet)
         └── README.md
 ```
@@ -38,13 +39,14 @@ demo, and follow that demo's `README.md` to reproduce what the video shows.
 |------|------|---------|
 | gha-runners | `src/terraform/gha-runners/` | Uses `github-aws-runners/terraform-aws-github-runner` to run ephemeral Spot GitHub Actions runners on AWS (API Gateway, Lambda, SSM, S3, EC2). Region `eu-central-1`. Helper scripts in `scripts/` publish the Lambda zips and set SSM parameters. |
 | platform | `src/k8s/platform/` | OpenTofu demo of the `daveopssh/tf-eks-platform` module (pinned by commit). Creates a VPC and EKS cluster in `eu-west-1`, installs add-ons (External Secrets, External DNS, cert-manager, AWS LB Controller, Traefik, Karpenter, kube-prometheus-stack) and deploys the local Helm chart in `app/` serving Nginx at `https://nginx.demo.daveops.sh`. Tear down with `destroy.sh`, not a plain `tofu destroy`. |
+| credentials-rotation | `src/cloud/credentials-rotation/` | OpenTofu creates a VPC (`terraform-aws-modules/vpc` 6.9.0), a `db.t4g.small` PostgreSQL 18 instance (`terraform-aws-modules/rds` 7.2.2) whose master password RDS manages and rotates in Secrets Manager, an empty Secrets Manager secret for the app user, an EKS cluster from `daveopssh/platform` (pinned by commit; External Secrets limited to the two DB secrets) and Stakater Reloader. `demo.sh up` applies (two phases), generates the app user's password, runs `k8s/db-bootstrap.yaml` in the cluster to create the `shop` DB and user, stores the credentials in Secrets Manager and deploys `k8s/app.yaml` (ExternalSecret + a `psql` loop). `demo.sh rotate` changes the app password; `demo.sh down` deletes the demo namespaces, removes Helm/Kubernetes resources from state and destroys. Passwords never go into OpenTofu state. Region `eu-west-1`; `allowed_cidr_blocks` defaults to `0.0.0.0/0` at the user's explicit request (short-lived demo). |
 
 ## Tooling
 
 - **OpenTofu** (`tofu`) is the primary IaC tool; Terraform-compatible HCL.
   `src/k8s/platform` requires OpenTofu `>= 1.11.2`.
 - AWS provider `~> 6.0`. Demos assume an AWS CLI profile named `personal`.
-- Kubernetes demos also need `aws`, `helm`, `kubectl` and `jq`.
+- Kubernetes demos also need `aws`, `helm`, `kubectl` and `jq`; `src/cloud/credentials-rotation` also needs `openssl`.
 - Shell scripts use `bash` with `set -Eeuo pipefail`.
 
 Standard workflow inside a demo directory:
